@@ -3,4 +3,4 @@
 
 Brotli==1.2.1
 urllib3==2.8.0
-certifi-2026==2.5
+certifi==2026.11.20

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import pytest
 
+from tls.schannel.errors import SchannelError
+
 
 def _reset_win32_module():
     """Restore win32 module to pre-load state (safe on Linux CI)."""
@@ -103,15 +105,29 @@ def test_ensure_win32_loads_bindings_on_win32_platform(mocker):
 
 
 def test_ensure_win32_second_call_is_idempotent(mocker):
+    import ctypes
+
     import tls.schannel.win32 as win32_mod
 
+    win32_mod._win32_loaded = False
     _mock_dlls(mocker)
     mocker.patch.object(win32_mod.sys, 'platform', 'win32')
 
     win32_mod.ensure_win32()
-    first_crypt32 = win32_mod.crypt32
+    # One WinDLL call each for crypt32, secur32, and kernel32.
+    assert ctypes.WinDLL.call_count == 3
     win32_mod.ensure_win32()
-    assert win32_mod.crypt32 is first_crypt32
+    assert ctypes.WinDLL.call_count == 3
+
+
+def test_ensure_win32_rejects_non_windows(mocker):
+    import tls.schannel.win32 as win32_mod
+
+    win32_mod._win32_loaded = False
+    mocker.patch.object(win32_mod.sys, 'platform', 'linux')
+
+    with pytest.raises(SchannelError, match='only available on Windows'):
+        win32_mod.ensure_win32()
 
 
 def test_module_constants_available_without_loading():

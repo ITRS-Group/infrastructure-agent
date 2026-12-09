@@ -9,6 +9,8 @@ Copyright (C) 2003-2026 ITRS Group Ltd. All rights reserved
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 
 from tls.schannel.errors import SchannelError
@@ -464,7 +466,7 @@ def test_send_fatal_alert_swallows_send_oserror_and_frees(mocker):
     secur32.FreeContextBuffer.assert_called_once_with(0xA11E)
 
 
-def test_send_fatal_alert_logs_when_accept_fails_without_token(mocker):
+def test_send_fatal_alert_logs_when_accept_fails_without_token(mocker, caplog):
     session_mod, sess, sock = _make_session(mocker)
     sess.have_ctx = True
     mocker.patch.object(session_mod, 'sizeof', return_value=12)
@@ -473,10 +475,18 @@ def test_send_fatal_alert_logs_when_accept_fails_without_token(mocker):
     secur32.AcceptSecurityContext.return_value = 0x80090304
     mocker.patch.object(session_mod.win32, 'secur32', secur32)
 
-    sess._send_fatal_alert(session_mod.win32.TLS1_ALERT_UNKNOWN_CA)
+    with caplog.at_level(logging.DEBUG, logger='tls'):
+        sess._send_fatal_alert(session_mod.win32.TLS1_ALERT_UNKNOWN_CA)
 
     sock.sendall.assert_not_called()
     secur32.FreeContextBuffer.assert_not_called()
+    assert len(caplog.records) == 1
+    record = caplog.records[0]
+    assert record.name == 'tls'
+    assert record.levelno == logging.DEBUG
+    assert record.getMessage() == (
+        'AcceptSecurityContext while generating TLS alert returned 0x80090304'
+    )
 
 
 def test_complete_auth_token_failure_raises(mocker):

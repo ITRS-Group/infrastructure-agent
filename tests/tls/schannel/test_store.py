@@ -231,30 +231,59 @@ def test_find_store_cert_skips_non_matching_thumbprint(mocker):
     crypt32.CertFreeCertificateContext.assert_called_once_with(ctx_match)
 
 
-def test_find_store_cert_by_name_skips_non_match_and_ignores_older(mocker):
+def test_find_store_cert_by_name_skips_non_match_and_ignores_older(mocker, caplog):
+    """Among SimpleName matches, keep the latest NotAfter, not first/last in enum order."""
     from tls.schannel import store as store_mod
     from tls.schannel import win32 as win32_names
 
     win32_mod, crypt32, _, _kernel32 = _load_win32_bindings(mocker)
 
     now = datetime.now(timezone.utc)
+    der_noise_before = _make_cert_der(cn='before.example.com')
     der_skip = _make_cert_der(cn='other.example.com')
-    der_newer = _make_cert_der(cn='chosen.example.com', not_after=now + timedelta(days=90))
     der_older = _make_cert_der(cn='chosen.example.com', not_after=now + timedelta(days=10))
+    der_newer = _make_cert_der(cn='chosen.example.com', not_after=now + timedelta(days=90))
+    # Trailing name match with lower NotAfter: must not win if selection is "last seen".
+    der_stale_after = _make_cert_der(cn='chosen.example.com', not_after=now + timedelta(days=5))
+    der_noise_after = _make_cert_der(cn='after.example.com')
+    ctx_noise_before, _ = _cert_context_ptr(win32_mod, der_noise_before)
     ctx_skip, _ = _cert_context_ptr(win32_mod, der_skip)
-    ctx_newer, _ = _cert_context_ptr(win32_mod, der_newer)
     ctx_older, _ = _cert_context_ptr(win32_mod, der_older)
+    ctx_newer, _ = _cert_context_ptr(win32_mod, der_newer)
+    ctx_stale_after, _ = _cert_context_ptr(win32_mod, der_stale_after)
+    ctx_noise_after, _ = _cert_context_ptr(win32_mod, der_noise_after)
+    dup_older = object()
     dup_newer = object()
+    store_handle = object()
 
-    crypt32.CertOpenStore.return_value = object()
-    crypt32.CertEnumCertificatesInStore.side_effect = [ctx_skip, ctx_newer, ctx_older, None]
-    crypt32.CertDuplicateCertificateContext.return_value = dup_newer
-    _fake_name_string_from_cn(store_mod, win32_names, crypt32)
+    crypt32.CertOpenStore.return_value = store_handle
+    crypt32.CertEnumCertificatesInStore.side_effect = [
+        ctx_noise_before,
+        ctx_skip,
+        ctx_older,
+        ctx_newer,
+        ctx_stale_after,
+        ctx_noise_after,
+        None,
+    ]
+    crypt32.CertDuplicateCertificateContext.side_effect = [dup_older, dup_newer]
+    _fake_name_string_from_cn(
+        store_mod,
+        win32_names,
+        crypt32,
+        friendly_by_cn={'chosen.example.com': ''},
+    )
 
-    found = store_mod.find_store_cert_by_name('chosen.example.com')
+    with caplog.at_level(logging.INFO, logger='tls'):
+        found = store_mod.find_store_cert_by_name('chosen.example.com')
 
     assert found is dup_newer
-    crypt32.CertFreeCertificateContext.assert_not_called()
+    assert 'via SimpleName' in caplog.text
+    crypt32.CertDuplicateCertificateContext.assert_has_calls(
+        [mocker.call(ctx_older), mocker.call(ctx_newer)],
+    )
+    crypt32.CertFreeCertificateContext.assert_called_once_with(dup_older)
+    crypt32.CertCloseStore.assert_called_once_with(store_handle, 0)
     crypt32.CertOpenStore.assert_called_once_with(
         win32_mod.CERT_STORE_PROV_SYSTEM_W,
         0,
@@ -266,6 +295,51 @@ def test_find_store_cert_by_name_skips_non_match_and_ignores_older(mocker):
     )
 
 
+@pytest.mark.parametrize(
+    'friendly_label',
+    [
+        '',
+        'Unrelated friendly label',
+    ],
+    ids=['empty_friendly', 'non_matching_friendly'],
+)
+def test_find_store_cert_by_name_picks_latest_not_after_on_simple_name_only(
+        mocker,
+        caplog,
+        friendly_label,
+):
+    from tls.schannel import store as store_mod
+    from tls.schannel import win32 as win32_names
+
+    win32_mod, crypt32, _, _kernel32 = _load_win32_bindings(mocker)
+
+    cn = 'pick-me.example.com'
+    now = datetime.now(timezone.utc)
+    der_old = _make_cert_der(cn=cn, not_after=now + timedelta(days=5))
+    der_new = _make_cert_der(cn=cn, not_after=now + timedelta(days=60))
+    ctx_old, _ = _cert_context_ptr(win32_mod, der_old)
+    ctx_new, _ = _cert_context_ptr(win32_mod, der_new)
+    dup_old = object()
+    dup_new = object()
+
+    crypt32.CertOpenStore.return_value = object()
+    crypt32.CertEnumCertificatesInStore.side_effect = [ctx_old, ctx_new, None]
+    crypt32.CertDuplicateCertificateContext.side_effect = [dup_old, dup_new]
+    _fake_name_string_from_cn(
+        store_mod,
+        win32_names,
+        crypt32,
+        friendly_by_cn={cn: friendly_label},
+    )
+
+    with caplog.at_level(logging.INFO, logger='tls'):
+        found = store_mod.find_store_cert_by_name(cn)
+
+    assert found is dup_new
+    crypt32.CertFreeCertificateContext.assert_called_once_with(dup_old)
+    assert 'via SimpleName' in caplog.text
+
+
 def test_find_store_cert_by_name_prefers_friendly_name(mocker):
     from tls.schannel import store as store_mod
     from tls.schannel import win32 as win32_names
@@ -273,27 +347,28 @@ def test_find_store_cert_by_name_prefers_friendly_name(mocker):
     win32_mod, crypt32, _, _kernel32 = _load_win32_bindings(mocker)
 
     now = datetime.now(timezone.utc)
-    # Same CN; FriendlyName distinguishes. Older FriendlyName match must still win
-    # over a newer simple-display-only match.
+    # Newer cert matches the query on SimpleName only; older cert matches on
+    # FriendlyName. FriendlyName rank must win even when the SimpleName match
+    # is newer.
     der_friendly = _make_cert_der(
         cn='host.example.com',
         not_after=now + timedelta(days=10),
     )
     der_other = _make_cert_der(
-        cn='host.example.com',
+        cn='web server',
         not_after=now + timedelta(days=90),
     )
     ctx_friendly, _ = _cert_context_ptr(win32_mod, der_friendly)
     ctx_other, _ = _cert_context_ptr(win32_mod, der_other)
+    dup_other = object()
     dup_friendly = object()
 
     crypt32.CertOpenStore.return_value = object()
     crypt32.CertEnumCertificatesInStore.side_effect = [ctx_other, ctx_friendly, None]
-    crypt32.CertDuplicateCertificateContext.return_value = dup_friendly
+    crypt32.CertDuplicateCertificateContext.side_effect = [dup_other, dup_friendly]
 
-    # Same CN: bind FriendlyName by ctx id (enumeration order alone is not enough).
     names = {
-        id(ctx_other): ('DC cert', 'host.example.com'),
+        id(ctx_other): ('DC cert', 'web server'),
         id(ctx_friendly): ('web server', 'host.example.com'),
     }
 
@@ -310,6 +385,7 @@ def test_find_store_cert_by_name_prefers_friendly_name(mocker):
 
     found = store_mod.find_store_cert_by_name('web server')
     assert found is dup_friendly
+    crypt32.CertFreeCertificateContext.assert_called_once_with(dup_other)
 
 
 def test_find_store_cert_open_failure(mocker):
@@ -336,6 +412,7 @@ def test_find_store_cert_not_found(mocker):
     with pytest.raises(SchannelError, match='server.tls.schannel.identity_cert_thumbprint'):
         store_mod.find_store_cert('00112233445566778899AABBCCDDEEFF00112233')
     crypt32.CertFreeCertificateContext.assert_not_called()
+    crypt32.CertCloseStore.assert_called_once_with(store_handle, 0)
 
 
 def test_find_store_cert_success_by_thumbprint(mocker, caplog):
@@ -388,11 +465,13 @@ def test_find_store_cert_by_name_not_found(mocker):
 
     _win32_mod, crypt32, _, _kernel32 = _load_win32_bindings(mocker)
 
-    crypt32.CertOpenStore.return_value = object()
+    store_handle = object()
+    crypt32.CertOpenStore.return_value = store_handle
     crypt32.CertEnumCertificatesInStore.return_value = None
 
     with pytest.raises(SchannelError, match='server.tls.schannel.identity_cert_name'):
         store_mod.find_store_cert_by_name('missing.example.com')
+    crypt32.CertCloseStore.assert_called_once_with(store_handle, 0)
 
 
 def test_find_store_cert_by_name_picks_latest_not_after(mocker, caplog):
@@ -589,3 +668,60 @@ def test_release_server_credential_without_kept_cert(mocker):
     crypt32.CertFreeCertificateContext.assert_not_called()
     assert handle._released is True
     assert handle._keep is None
+
+
+def test_name_matches_exact_only(mocker):
+    from tls.schannel import store as store_mod
+
+    mocker.patch.object(store_mod.win32, 'CERT_NAME_FRIENDLY_DISPLAY_TYPE', 5)
+    mocker.patch.object(store_mod.win32, 'CERT_NAME_SIMPLE_DISPLAY_TYPE', 4)
+    mocker.patch.object(
+        store_mod,
+        '_cert_get_name_string',
+        side_effect=lambda ctx, typ: (
+            'Host Display' if typ == 5 else 'host.example.com'
+        ),
+    )
+    ctx = object()
+
+    assert store_mod._evaluate_name_match('host.example.com', ctx) == store_mod._MATCH_SIMPLE
+    assert store_mod._evaluate_name_match('HOST.EXAMPLE.COM', ctx) == store_mod._MATCH_SIMPLE
+    assert store_mod._evaluate_name_match('  host.example.com  ', ctx) == store_mod._MATCH_SIMPLE
+    assert store_mod._evaluate_name_match('Host Display', ctx) == store_mod._MATCH_FRIENDLY
+
+    mocker.patch.object(
+        store_mod,
+        '_cert_get_name_string',
+        side_effect=lambda _ctx, typ: (
+            '' if typ == 5 else 'host.example.com'
+        ),
+    )
+    assert store_mod._evaluate_name_match('host.example.com', ctx) == store_mod._MATCH_SIMPLE
+
+    assert store_mod._match_via_label(store_mod._MATCH_SIMPLE) == 'SimpleName'
+    assert store_mod._match_via_label(store_mod._MATCH_FRIENDLY) == 'FriendlyName'
+    assert store_mod._match_via_label(0) == 'no match'
+    # Substring / wildcard-style values must not match.
+    assert store_mod._evaluate_name_match('host', ctx) == 0
+    assert store_mod._evaluate_name_match('*.example.com', ctx) == 0
+    assert store_mod._evaluate_name_match('host*', ctx) == 0
+    assert store_mod._evaluate_name_match('', ctx) == 0
+    assert store_mod._evaluate_name_match('other.example.com', ctx) == 0
+
+
+def test_name_matches_friendly_when_distinct_from_simple(mocker):
+    from tls.schannel import store as store_mod
+
+    mocker.patch.object(store_mod.win32, 'CERT_NAME_FRIENDLY_DISPLAY_TYPE', 5)
+    mocker.patch.object(store_mod.win32, 'CERT_NAME_SIMPLE_DISPLAY_TYPE', 4)
+    mocker.patch.object(
+        store_mod,
+        '_cert_get_name_string',
+        side_effect=lambda ctx, typ: (
+            'My Server Cert' if typ == 5 else 'cn.example.com'
+        ),
+    )
+    ctx = object()
+
+    assert store_mod._evaluate_name_match('My Server Cert', ctx) == store_mod._MATCH_FRIENDLY
+    assert store_mod._evaluate_name_match('My Server', ctx) == 0

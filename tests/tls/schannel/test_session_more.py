@@ -36,9 +36,11 @@ def test_handshake_incomplete_message_then_ok(mocker):
     session_mod, sess, sock = _make_session(mocker)
     sess._buf = bytearray(b'partial')
     calls = {'n': 0}
+    input_buf_lens = []
 
     def accept(*args):
         grant_stream_attr(session_mod, args)
+        input_buf_lens.append(len(sess._buf))
         calls['n'] += 1
         if calls['n'] == 1:
             return session_mod.win32.SEC_E_INCOMPLETE_MESSAGE
@@ -55,7 +57,9 @@ def test_handshake_incomplete_message_then_ok(mocker):
     sess.handshake()
 
     assert calls['n'] == 2
-    sock.recv.assert_called_once()
+    assert input_buf_lens == [len(b'partial'), len(b'partialrest')]
+    sock.recv.assert_called_once_with(16384)
+    assert sess._buf == bytearray()
     assert sess.have_ctx is True
 
 
@@ -63,9 +67,11 @@ def test_handshake_continue_needed_then_ok(mocker):
     session_mod, sess, sock = _make_session(mocker)
     sess._buf = bytearray(b'token1')
     rounds = []
+    input_buf_lens = []
 
     def accept(*args):
         grant_stream_attr(session_mod, args)
+        input_buf_lens.append(len(sess._buf))
         out_desc = args[6]
         out_buf = out_desc.pBuffers
         if not rounds:
@@ -88,8 +94,12 @@ def test_handshake_continue_needed_then_ok(mocker):
     sess.handshake()
 
     assert secur32.AcceptSecurityContext.call_count == 2
-    secur32.FreeContextBuffer.assert_called_once()
+    assert input_buf_lens == [len(b'token1'), len(b'token2')]
+    secur32.CompleteAuthToken.assert_not_called()
+    secur32.FreeContextBuffer.assert_called_once_with(0x1000)
+    sock.recv.assert_called_once_with(16384)
     sock.sendall.assert_called_once_with(b'out')
+    assert sess._buf == bytearray()
 
 
 def test_handshake_keeps_extra_input_buffer(mocker):
@@ -148,9 +158,11 @@ def test_handshake_stream_sizes_query_failure(mocker):
 def test_handshake_complete_and_continue_then_ok(mocker):
     session_mod, sess, sock = _make_session(mocker)
     rounds = []
+    input_buf_lens = []
 
     def accept(*args):
         grant_stream_attr(session_mod, args)
+        input_buf_lens.append(len(sess._buf))
         if not rounds:
             rounds.append(1)
             return session_mod.win32.SEC_I_COMPLETE_AND_CONTINUE
@@ -170,6 +182,9 @@ def test_handshake_complete_and_continue_then_ok(mocker):
 
     secur32.CompleteAuthToken.assert_called_once()
     assert secur32.AcceptSecurityContext.call_count == 2
+    assert input_buf_lens == [len(b'token1'), len(b'token2')]
+    sock.recv.assert_called_once_with(16384)
+    assert sess._buf == bytearray()
 
 
 def test_load_connection_info_success(mocker):
@@ -309,6 +324,26 @@ def test_decrypt_failure_raises(mocker):
 
     with pytest.raises(SchannelError, match='DecryptMessage failed'):
         sess._decrypt_more()
+
+
+def test_decrypt_more_fails_and_logs_on_renegotiate(mocker, caplog):
+    import logging
+
+    session_mod, sess, _sock = _make_session(mocker, check_client_cert=False)
+    sess.sizes = mocker.Mock()
+    sess._buf = bytearray(b'ciphertext')
+
+    secur32 = mocker.Mock()
+    secur32.DecryptMessage.return_value = 0x00090321
+    mocker.patch.object(session_mod.win32, 'secur32', secur32)
+    mocker.patch.object(session_mod.win32, 'SEC_I_CONTEXT_EXPIRED', 0x90317)
+    mocker.patch.object(session_mod.win32, 'SEC_I_RENEGOTIATE', 0x00090321)
+
+    with caplog.at_level(logging.ERROR, logger='tls'):
+        with pytest.raises(SchannelError, match='does not support renegotiation'):
+            sess._decrypt_more()
+    assert 'renegotiation' in caplog.text
+    assert '0x00090321' in caplog.text
 
 
 def test_decrypt_success_data_and_extra(mocker):

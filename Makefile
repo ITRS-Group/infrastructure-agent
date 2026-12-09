@@ -145,9 +145,15 @@ endif
 agent: $(VENV)
 	@# Build the infrastructure agent
 	mkdir -p $(BUILD_EXE_DIR) $(INSTALLER_DIR)
-	. $(VENV)/bin/activate && python -m cx_Freeze build
+	@# The cx_Freeze ssl hook copies $$SSL_CERT_FILE (else freeze_core's share/certs.pem, which still
+	@# contains the eMudhra emSign ECC Root CA - G3) to bin/share/certs.pem on Linux. Ship certifi's
+	@# bundle instead (OP-78155). The packages are built by the top-level Makefile, which does the same
+	@# and then ships the file as a link to the host trust store.
+	. $(VENV)/bin/activate && SSL_CERT_FILE="$$(python -c 'import certifi; print(certifi.where())')" python -m cx_Freeze build
 	cp -r $(CX_FREEZE_DIR)/* $(BUILD_EXE_DIR)
 ifeq ($(PLATFORM),linux)
+	@# Fail the build if the frozen CA file is not certifi's bundle.
+	. $(VENV)/bin/activate && cmp "$$(python -c 'import certifi; print(certifi.where())')" $(BUILD_EXE_DIR)/share/certs.pem
 ifneq ($(_SHIP_PKCS11),)
 	chmod +x scripts/bundle_pkcs11_provider.sh
 	. $(VENV)/bin/activate && PYTHON=$(PYTHON) ./scripts/bundle_pkcs11_provider.sh $(BUILD_EXE_DIR)

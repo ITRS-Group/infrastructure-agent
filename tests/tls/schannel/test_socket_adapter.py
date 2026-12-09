@@ -144,7 +144,7 @@ def test_peercert_dict_no_san_extension():
     der = _make_cert_der(cn='only-cn.example.com')
     d = peercert_dict_from_der(der)
     assert 'subjectAltName' not in d
-    assert d['subject']
+    assert any(item[0] == ('commonName', 'only-cn.example.com') for item in d['subject'])
 
 
 def test_wrap_accepted_success(mocker):
@@ -293,14 +293,29 @@ def test_getpeercert_binary_form(mocker):
     assert sock.getpeercert(binary_form=True) == der
 
 
+def test_getpeercert_returns_dict_from_cached_der(mocker):
+    import tls.schannel.socket_adapter as adapter
+
+    der = _make_cert_der(cn='cached.example.com')
+    session = mocker.Mock()
+    session._peer_der = der
+    sock = adapter.SchannelSocket(mocker.Mock(), session, ('1.2.3.4', 1))
+    run_pool = mocker.patch.object(adapter, '_run_on_pool')
+
+    assert sock.getpeercert() == peercert_dict_from_der(der)
+    run_pool.assert_not_called()
+
+
 def test_getpeercert_returns_none_when_missing(mocker):
     import tls.schannel.socket_adapter as adapter
 
     session = mocker.Mock()
     session._peer_der = None
     sock = adapter.SchannelSocket(mocker.Mock(), session, ('1.2.3.4', 1))
+    run_pool = mocker.patch.object(adapter, '_run_on_pool')
 
     assert sock.getpeercert() is None
+    run_pool.assert_not_called()
 
 
 def test_recv_pool_errors_surface(mocker):
@@ -390,3 +405,173 @@ def test_close_swallows_when_fallback_also_fails(mocker):
     sock.close()  # must not raise
 
     session.close.assert_called_once()
+
+
+def test_wrap_accepted_preserves_schannel_error(mocker):
+    import tls.schannel.socket_adapter as adapter
+
+    # wrap_accepted lives in socket_adapter; patch where symbols are used.
+    mocker.patch('tls.schannel.session.win32.ensure_win32')
+    pool = mocker.Mock()
+    pool.spawn.return_value.get.side_effect = SchannelError(
+        'No certificate with server.tls.schannel.identity_cert_thumbprint=AABB',
+        winerror=None,
+    )
+    mocker.patch.object(adapter, '_get_thread_pool', return_value=pool)
+
+    conn = mocker.Mock()
+    conn.fileno.return_value = 3
+    conn.getpeername.return_value = ('1.2.3.4', 1234)
+    mocker.patch.object(adapter, '_RawSocket', return_value=mocker.Mock())
+    mocker.patch.object(adapter, 'SchannelServerSession')
+
+    with pytest.raises(SchannelError, match='server.tls.schannel.identity_cert_thumbprint') as ei:
+        SchannelSocket.wrap_accepted(conn, cred=object(), handshake_timeout=1.0)
+    assert 'Schannel handshake failed' not in str(ei.value)
+
+
+def _reset_schannel_thread_pool_module_state(adapter):
+    adapter._thread_pool = None
+    adapter._thread_pool_size = None
+
+
+def test_configure_thread_pool_sizes_from_max_active(mocker):
+    import tls.schannel.socket_adapter as adapter
+
+    mock_pool_cls = mocker.patch('gevent.threadpool.ThreadPool')
+    _reset_schannel_thread_pool_module_state(adapter)
+    try:
+        adapter.configure_thread_pool(15)
+        mock_pool_cls.assert_called_once_with(15)
+        assert adapter._thread_pool_size == 15
+        assert adapter._get_thread_pool() is mock_pool_cls.return_value
+
+        # Same size: do not recreate.
+        mock_pool_cls.reset_mock()
+        adapter.configure_thread_pool(15)
+        mock_pool_cls.assert_not_called()
+
+        # Different size: recreate.
+        adapter.configure_thread_pool(4)
+        mock_pool_cls.assert_called_once_with(4)
+        assert adapter._thread_pool_size == 4
+    finally:
+        _reset_schannel_thread_pool_module_state(adapter)
+
+
+def test_get_thread_pool_requires_configure():
+    import tls.schannel.socket_adapter as adapter
+
+    _reset_schannel_thread_pool_module_state(adapter)
+    try:
+        with pytest.raises(SchannelError, match='not configured'):
+            adapter._get_thread_pool()
+    finally:
+        _reset_schannel_thread_pool_module_state(adapter)
+
+
+def test_shutdown_thread_pool_joins_then_kills(mocker):
+    import tls.schannel.socket_adapter as adapter
+
+    pool = mocker.Mock()
+    _reset_schannel_thread_pool_module_state(adapter)
+    try:
+        adapter._thread_pool = pool
+        adapter._thread_pool_size = 4
+
+        adapter.shutdown_thread_pool()
+
+        pool.join.assert_called_once()
+        pool.kill.assert_called_once()
+        assert adapter._thread_pool is None
+        assert adapter._thread_pool_size is None
+    finally:
+        _reset_schannel_thread_pool_module_state(adapter)
+
+
+def test_shutdown_thread_pool_kills_when_join_fails(mocker):
+    import tls.schannel.socket_adapter as adapter
+
+    pool = mocker.Mock()
+    pool.join.side_effect = RuntimeError('join failed')
+    _reset_schannel_thread_pool_module_state(adapter)
+    try:
+        adapter._thread_pool = pool
+        adapter._thread_pool_size = 2
+
+        with pytest.raises(RuntimeError, match='join failed'):
+            adapter.shutdown_thread_pool()
+
+        pool.kill.assert_called_once()
+        assert adapter._thread_pool is None
+    finally:
+        _reset_schannel_thread_pool_module_state(adapter)
+
+
+def test_shutdown_thread_pool_when_unset():
+    import tls.schannel.socket_adapter as adapter
+
+    _reset_schannel_thread_pool_module_state(adapter)
+    try:
+        adapter.shutdown_thread_pool()
+        assert adapter._thread_pool is None
+    finally:
+        _reset_schannel_thread_pool_module_state(adapter)
+
+
+def test_run_on_pool_applies_socket_timeout_in_worker(mocker):
+    import tls.schannel.socket_adapter as adapter
+
+    sock = mocker.Mock()
+    captured = {}
+
+    async_result = mocker.Mock()
+    async_result.get.return_value = b'data'
+
+    def fake_spawn(worker):
+        captured['worker'] = worker
+        return async_result
+
+    mocker.patch.object(adapter, '_get_thread_pool', return_value=mocker.Mock(spawn=fake_spawn))
+
+    out = adapter._run_on_pool(sock, 0.5, lambda: b'data')
+    assert out == b'data'
+    captured['worker']()
+    sock.setblocking.assert_called_once_with(True)
+    sock.settimeout.assert_called_once_with(0.5)
+    async_result.get.assert_called_once_with()
+
+
+def test_run_on_pool_uses_pool_wait_when_no_socket_timeout(mocker):
+    import tls.schannel.socket_adapter as adapter
+
+    sock = mocker.Mock()
+    async_result = mocker.Mock()
+    async_result.get.return_value = None
+
+    mocker.patch.object(
+        adapter,
+        '_get_thread_pool',
+        return_value=mocker.Mock(spawn=lambda worker: async_result),
+    )
+
+    adapter._run_on_pool(sock, None, lambda: None, pool_wait=42.0)
+    async_result.get.assert_called_once_with(timeout=42.0)
+
+
+def test_schannel_socket_recv_waits_without_gevent_timeout(mocker):
+    import tls.schannel.socket_adapter as adapter
+
+    raw = mocker.Mock()
+    session = mocker.Mock()
+    session.recv_clear.return_value = b'x'
+    sock = adapter.SchannelSocket(raw, session, ('1.2.3.4', 1))
+    sock.settimeout(0.1)
+
+    async_result = mocker.Mock()
+    async_result.get.return_value = b'x'
+    spawn = mocker.Mock(return_value=async_result)
+    mocker.patch.object(adapter, '_get_thread_pool', return_value=mocker.Mock(spawn=spawn))
+
+    assert sock.recv(4096) == b'x'
+    async_result.get.assert_called_once_with()

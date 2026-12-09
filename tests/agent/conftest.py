@@ -15,6 +15,11 @@ if TYPE_CHECKING:
     from agent.config import EnvironmentVariableConfig
 
 
+@pytest.fixture(autouse=True)
+def _patch_startup_log(mocker):
+    mocker.patch('agent.config.startup_log', side_effect=lambda *args, **kwargs: None)
+
+
 @pytest.fixture()
 def global_environment_variables(agent_config) -> EnvironmentVariableConfig:
     return agent_config.environment_variables

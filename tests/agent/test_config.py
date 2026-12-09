@@ -1005,8 +1005,53 @@ def test_tls_config_connector_normalized():
 
 
 def test_tls_config_schannel_ignores_cipher_suite():
+    import agent.config as agent_config
     tls = TLSConfig(connector='schannel', schannel_cert_name='host', cipher_suite='ECDH+AESGCM')
     assert tls.cipher_suite is None
+    agent_config.startup_log.assert_any_call(
+        'Ignoring leftover TLS file options with connector=schannel: cipher_suite',
+        prefix='[WARNING]',
+    )
+
+
+@pytest.mark.parametrize(
+    'pem_kwargs',
+    [
+        {'ca_cert': '/ca.crt'},
+        {'ca_path': '/ca/dir'},
+        {'cert_file': '/a.crt'},
+        {'key_file': '/a.key'},
+        {'key_file': '/a.key', 'key_passphrase': 'secret'},
+    ],
+    ids=['ca_cert', 'ca_path', 'cert_file', 'key_file', 'key_passphrase'],
+)
+def test_tls_config_schannel_ignores_leftover_pem(pem_kwargs):
+    import agent.config as agent_config
+    tls = TLSConfig(connector='schannel', schannel_cert_name='host', **pem_kwargs)
+    assert tls.schannel_cert_name == 'host'
+    assert tls.ca_cert is None
+    assert tls.ca_path is None
+    assert tls.cert_file is None
+    assert tls.key_file is None
+    assert tls.key_passphrase is None
+    order = ('ca_cert', 'ca_path', 'cert_file', 'key_file', 'key_passphrase')
+    leftover = [key for key in order if key in pem_kwargs]
+    agent_config.startup_log.assert_any_call(
+        'Ignoring leftover TLS file options with connector=schannel: ' + ', '.join(leftover),
+        prefix='[WARNING]',
+    )
+
+
+def test_tls_config_pkcs11_ignores_explicit_cipher_suite():
+    tls = TLSConfig(
+        connector='pkcs11',
+        cipher_suite='ECDH+AESGCM',
+        pkcs11_module='/m.so',
+        pkcs11_key_uri='pkcs11:object=key',
+        pkcs11_cert_uri='pkcs11:object=cert',
+        pkcs11_key_pin='1',
+    )
+    assert tls.cipher_suite == 'system'
 
 
 def test_tls_config_schannel_forces_mtls():
@@ -1044,6 +1089,25 @@ def test_tls_config_pkcs11_forces_mtls():
     )
 
 
+def _token_connector_tls(connector):
+    """Minimum valid tls mapping for a PKCS#11 or Schannel connector."""
+    if connector == 'pkcs11':
+        return {
+            'connector': 'pkcs11',
+            'pkcs11': {
+                'module_path': 'token.so',
+                'identity_key': {'uri': 'pkcs11:object=key'},
+                'identity_cert': {'uri': 'pkcs11:object=cert'},
+            },
+        }
+    if connector == 'schannel':
+        return {
+            'connector': 'schannel',
+            'schannel': {'identity_cert_name': 'host'},
+        }
+    raise ValueError(connector)
+
+
 _SERVER_ALLOWED_HOSTS_DEFAULT = object()
 
 
@@ -1065,68 +1129,34 @@ def _server_config_dict(tls: dict, allowed_hosts=_SERVER_ALLOWED_HOSTS_DEFAULT, 
     }
 
 
-def test_server_config_schannel_null_allowed_hosts_becomes_empty():
+@pytest.mark.parametrize('connector', ['pkcs11', 'schannel'])
+def test_server_config_token_connector_null_allowed_hosts_becomes_empty(connector):
     import agent.config as agent_config
-    cfg = ServerConfig.from_dict(_server_config_dict({
-        'connector': 'schannel',
-        'schannel': {'identity_cert_name': 'host'},
-    }, allowed_hosts=None))
+    cfg = ServerConfig.from_dict(_server_config_dict(
+        _token_connector_tls(connector), allowed_hosts=None,
+    ))
     assert cfg.allowed_hosts == []
     agent_config.startup_log.assert_any_call(
-        'Forcing allowed_hosts to [] for connector=schannel',
-        prefix='[WARNING]',
-    )
-
-
-def test_server_config_pkcs11_null_allowed_hosts_becomes_empty():
-    import agent.config as agent_config
-    cfg = ServerConfig.from_dict(_server_config_dict({
-        'connector': 'pkcs11',
-        'pkcs11': {
-            'module_path': 'token.so',
-            'identity_key': {'uri': 'pkcs11:object=key'},
-            'identity_cert': {'uri': 'pkcs11:object=cert'},
-        },
-    }, allowed_hosts=None))
-    assert cfg.allowed_hosts == []
-    agent_config.startup_log.assert_any_call(
-        'Forcing allowed_hosts to [] for connector=pkcs11',
+        f'Forcing allowed_hosts to [] for connector={connector}',
         prefix='[WARNING]',
     )
 
 
 def test_server_config_pkcs11_keeps_empty_allowed_hosts():
     import agent.config as agent_config
-    cfg = ServerConfig.from_dict(_server_config_dict({
-        'connector': 'pkcs11',
-        'pkcs11': {
-            'module_path': 'token.so',
-            'identity_key': {'uri': 'pkcs11:object=key'},
-            'identity_cert': {'uri': 'pkcs11:object=cert'},
-        },
-    }, allowed_hosts=[]))
+    cfg = ServerConfig.from_dict(_server_config_dict(
+        _token_connector_tls('pkcs11'), allowed_hosts=[],
+    ))
     assert cfg.allowed_hosts == []
     messages = [call.args[0] for call in agent_config.startup_log.call_args_list]
     assert not any(message.startswith('Forcing allowed_hosts') for message in messages)
 
 
-def test_server_config_schannel_keeps_allowed_hosts():
-    cfg = ServerConfig.from_dict(_server_config_dict({
-        'connector': 'schannel',
-        'schannel': {'identity_cert_name': 'host'},
-    }, allowed_hosts=['opsview.example']))
-    assert cfg.allowed_hosts == ['opsview.example']
-
-
-def test_server_config_pkcs11_keeps_allowed_hosts():
-    cfg = ServerConfig.from_dict(_server_config_dict({
-        'connector': 'pkcs11',
-        'pkcs11': {
-            'module_path': 'token.so',
-            'identity_key': {'uri': 'pkcs11:object=key'},
-            'identity_cert': {'uri': 'pkcs11:object=cert'},
-        },
-    }, allowed_hosts=['opsview.example']))
+@pytest.mark.parametrize('connector', ['pkcs11', 'schannel'])
+def test_server_config_token_connector_keeps_allowed_hosts(connector):
+    cfg = ServerConfig.from_dict(_server_config_dict(
+        _token_connector_tls(connector), allowed_hosts=['opsview.example'],
+    ))
     assert cfg.allowed_hosts == ['opsview.example']
 
 
@@ -1140,59 +1170,33 @@ def test_server_config_file_connector_keeps_null_allowed_hosts():
     assert cfg.allowed_hosts is None
 
 
-def test_server_config_schannel_forces_tls_enabled():
+@pytest.mark.parametrize('connector', ['pkcs11', 'schannel'])
+def test_server_config_token_connector_forces_tls_enabled(connector):
     import agent.config as agent_config
-    cfg = ServerConfig.from_dict(_server_config_dict({
-        'connector': 'schannel',
-        'schannel': {'identity_cert_name': 'host'},
-    }, allowed_hosts=[], tls_enabled=False))
+    cfg = ServerConfig.from_dict(_server_config_dict(
+        _token_connector_tls(connector), allowed_hosts=[], tls_enabled=False,
+    ))
     assert cfg.tls_enabled is True
     agent_config.startup_log.assert_any_call(
-        'Forcing tls_enabled for connector=schannel',
-        prefix='[WARNING]',
-    )
-
-
-def test_server_config_pkcs11_forces_tls_enabled():
-    import agent.config as agent_config
-    cfg = ServerConfig.from_dict(_server_config_dict({
-        'connector': 'pkcs11',
-        'pkcs11': {
-            'module_path': 'token.so',
-            'identity_key': {'uri': 'pkcs11:object=key'},
-            'identity_cert': {'uri': 'pkcs11:object=cert'},
-        },
-    }, allowed_hosts=[], tls_enabled=False))
-    assert cfg.tls_enabled is True
-    agent_config.startup_log.assert_any_call(
-        'Forcing tls_enabled for connector=pkcs11',
+        f'Forcing tls_enabled for connector={connector}',
         prefix='[WARNING]',
     )
 
 
 def test_server_config_pkcs11_tls_enabled_is_silent():
     import agent.config as agent_config
-    cfg = ServerConfig.from_dict(_server_config_dict({
-        'connector': 'pkcs11',
-        'pkcs11': {
-            'module_path': 'token.so',
-            'identity_key': {'uri': 'pkcs11:object=key'},
-            'identity_cert': {'uri': 'pkcs11:object=cert'},
-        },
-    }, allowed_hosts=[]))
+    cfg = ServerConfig.from_dict(_server_config_dict(
+        _token_connector_tls('pkcs11'), allowed_hosts=[],
+    ))
     assert cfg.tls_enabled is True
     messages = [call.args[0] for call in agent_config.startup_log.call_args_list]
     assert not any(message.startswith('Forcing tls_enabled') for message in messages)
 
 
-def test_tls_config_pkcs11_rejected_outside_server():
+@pytest.mark.parametrize('connector', ['pkcs11', 'schannel'])
+def test_tls_config_token_connector_rejected_outside_server(connector):
     with pytest.raises(ConfigurationError, match='only supported under server.tls'):
-        TLSConfig.from_dict({'connector': 'pkcs11'})
-
-
-def test_tls_config_schannel_rejected_outside_server():
-    with pytest.raises(ConfigurationError, match='only supported under server.tls'):
-        TLSConfig.from_dict({'connector': 'schannel'})
+        TLSConfig.from_dict({'connector': connector})
 
 
 @pytest.mark.parametrize('section', ['cachemanager', 'forwarders'])
@@ -1205,8 +1209,9 @@ def test_tls_config_token_connector_rejected_for_section(section, connector):
         TLSConfig.from_dict({'connector': connector}, section=section)
 
 
+@pytest.mark.parametrize('connector', ['pkcs11', 'schannel'])
 @pytest.mark.parametrize('tls_enabled', [True, False])
-def test_cachemanager_rejects_pkcs11_and_schannel(tls_enabled):
+def test_cachemanager_rejects_pkcs11_and_schannel(tls_enabled, connector):
     base = {
         'host': '127.0.0.1',
         'port': 8184,
@@ -1216,9 +1221,8 @@ def test_cachemanager_rejects_pkcs11_and_schannel(tls_enabled):
         'max_item_size': 0,
         'tls_enabled': tls_enabled,
     }
-    for connector in ('pkcs11', 'schannel'):
-        with pytest.raises(ConfigurationError, match='rejected in cachemanager.tls'):
-            CacheManagerConfig.from_dict({**base, 'tls': {'connector': connector}})
+    with pytest.raises(ConfigurationError, match='rejected in cachemanager.tls'):
+        CacheManagerConfig.from_dict({**base, 'tls': {'connector': connector}})
 
 
 def test_cachemanager_tls_enabled_without_tls_block():
@@ -1263,13 +1267,13 @@ def test_cachemanager_file_connector_ok():
     assert cfg.tls.cert_file == 'cert.pem'
 
 
+@pytest.mark.parametrize('connector', ['pkcs11', 'schannel'])
 @pytest.mark.parametrize('tls_enabled', [True, False])
-def test_forwarder_rejects_pkcs11_and_schannel(tls_enabled):
-    for connector in ('pkcs11', 'schannel'):
-        with pytest.raises(ConfigurationError, match='rejected in forwarders.tls'):
-            ForwarderClientConfig(
-                host='host', port=99, tls_enabled=tls_enabled, tls={'connector': connector},
-            )
+def test_forwarder_rejects_pkcs11_and_schannel(tls_enabled, connector):
+    with pytest.raises(ConfigurationError, match='rejected in forwarders.tls'):
+        ForwarderClientConfig(
+            host='host', port=99, tls_enabled=tls_enabled, tls={'connector': connector},
+        )
 
 
 def test_forwarder_file_connector_ok():
@@ -1317,9 +1321,16 @@ def test_tls_config_file_rejects_cert_store():
         TLSConfig(schannel_cert_store='my')
 
 
-def test_tls_config_file_rejects_schannel_identity():
-    with pytest.raises(ConfigurationError, match='require server.tls.connector=schannel'):
-        TLSConfig(schannel_cert_name='host.example.com')
+@pytest.mark.parametrize('field, value', [
+    ('schannel_cert_name', 'host.example.com'),
+    ('schannel_cert_thumbprint', 'AABB'),
+], ids=['name', 'thumbprint'])
+def test_tls_config_file_rejects_schannel_identity(field, value):
+    with pytest.raises(
+        ConfigurationError,
+        match=f'require server.tls.connector=schannel \\({field}\\)',
+    ):
+        TLSConfig(**{field: value})
 
 
 def test_tls_config_rejects_python_ssl_connector():
@@ -1340,29 +1351,24 @@ def test_tls_config_file_rejects_system_cipher_suite():
         TLSConfig(cipher_suite='system')
 
 
-def test_tls_config_pkcs11_nest_must_be_mapping():
-    with pytest.raises(ConfigurationError, match="'pkcs11' must be a mapping"):
-        TLSConfig.from_dict({'pkcs11': 'token.so'})
+@pytest.mark.parametrize('nest, value', [
+    ('pkcs11', 'token.so'),
+    ('schannel', 'MY'),
+])
+def test_tls_config_token_nest_must_be_mapping(nest, value):
+    with pytest.raises(ConfigurationError, match=f"'{nest}' must be a mapping"):
+        TLSConfig.from_dict({nest: value})
 
 
-def test_tls_config_schannel_nest_must_be_mapping():
-    with pytest.raises(ConfigurationError, match="'schannel' must be a mapping"):
-        TLSConfig.from_dict({'schannel': 'MY'})
-
-
-def test_tls_config_rejects_unknown_pkcs11_nest_key():
-    with pytest.raises(ConfigurationError, match="Unexpected configuration in 'tls.pkcs11': 'slot'"):
+@pytest.mark.parametrize('connector', ['pkcs11', 'schannel'])
+def test_tls_config_rejects_unknown_token_nest_key(connector):
+    with pytest.raises(
+        ConfigurationError,
+        match=f"Unexpected configuration in 'tls\\.{connector}': 'slot'",
+    ):
         TLSConfig.from_dict(section='server', config={
-            'connector': 'pkcs11',
-            'pkcs11': {'slot': 1},
-        })
-
-
-def test_tls_config_rejects_unknown_schannel_nest_key():
-    with pytest.raises(ConfigurationError, match="Unexpected configuration in 'tls.schannel': 'slot'"):
-        TLSConfig.from_dict(section='server', config={
-            'connector': 'schannel',
-            'schannel': {'slot': 1},
+            'connector': connector,
+            connector: {'slot': 1},
         })
 
 
@@ -1390,6 +1396,16 @@ def test_tls_config_schannel_rejects_pkcs11_nest():
             'schannel': {'identity_cert_name': 'host'},
             'pkcs11': {'module_path': '/m.so'},
         })
+
+
+def test_tls_config_schannel_rejects_pkcs11_identity():
+    with pytest.raises(ConfigurationError, match='cannot be combined with pkcs11'):
+        TLSConfig(
+            connector='schannel',
+            schannel_cert_name='host',
+            pkcs11_module='/m.so',
+            pkcs11_key_uri='pkcs11:x',
+        )
 
 
 def test_tls_config_pkcs11_from_dict_warns_leftover_context_options(monkeypatch):

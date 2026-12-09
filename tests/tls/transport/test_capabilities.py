@@ -18,11 +18,6 @@ from tls.transport.capabilities import (
 )
 
 
-@pytest.fixture(autouse=True)
-def _set_startup_log(mocker):
-    mocker.patch('agent.config.startup_log', return_value=lambda *args, **kwargs: print(*args, kwargs))
-
-
 def _pkcs11(**kwargs):
     values = dict(
         connector='pkcs11',
@@ -82,11 +77,6 @@ def test_select_file_with_pem(platform_linux):
     assert sel.backend == 'python_ssl'
 
 
-def test_unset_connector_with_schannel_keys_fails(platform_win):
-    with pytest.raises(ConfigurationError, match='require server.tls.connector=schannel'):
-        TLSConfig(schannel_cert_name='host.example.com')
-
-
 def test_pkcs11_connector_uses_python_ssl(platform_linux):
     tls = _pkcs11()
     assert tls.backend == 'python_ssl'
@@ -105,40 +95,6 @@ def test_select_explicit_schannel(platform_win):
     sel = select_backend(tls, platform_win)
     assert sel.backend == 'schannel'
     assert tls.check_client_cert is True
-
-
-def test_select_explicit_schannel_without_identity_fails(platform_win):
-    with pytest.raises(ConfigurationError, match='identity_cert_name'):
-        TLSConfig(connector='schannel')
-
-
-@pytest.mark.parametrize(
-    'pem_kwargs',
-    [
-        {'ca_cert': '/ca.crt'},
-        {'ca_path': '/ca/dir'},
-        {'cert_file': '/a.crt'},
-        {'key_file': '/a.key'},
-        {'key_file': '/a.key', 'key_passphrase': 'secret'},
-    ],
-    ids=['ca_cert', 'ca_path', 'cert_file', 'key_file', 'key_passphrase'],
-)
-def test_schannel_warns_and_ignores_pem(pem_kwargs, monkeypatch):
-    messages = []
-    monkeypatch.setattr(
-        'agent.config.startup_log',
-        lambda message, prefix='[INFO]': messages.append(f'{prefix} {message}'),
-    )
-    tls = TLSConfig(connector='schannel', schannel_cert_name='host', **pem_kwargs)
-    assert tls.schannel_cert_name == 'host'
-    assert tls.ca_cert is None
-    assert tls.cert_file is None
-    assert tls.key_file is None
-    assert tls.key_passphrase is None
-    assert any(
-        line.startswith('[WARNING] Ignoring leftover TLS file options')
-        for line in messages
-    )
 
 
 def test_select_explicit_schannel_on_linux_fails(platform_linux):
@@ -165,54 +121,6 @@ def test_select_explicit_schannel_on_server_2016_fails():
 def test_pkcs11_identity_on_windows_is_python_ssl(platform_win):
     sel = select_backend(_pkcs11(), platform_win)
     assert sel.backend == 'python_ssl'
-
-
-def test_schannel_ignores_cipher_suite(monkeypatch):
-    messages = []
-    monkeypatch.setattr(
-        'agent.config.startup_log',
-        lambda message, prefix='[INFO]': messages.append(f'{prefix} {message}'),
-    )
-    tls = TLSConfig(
-        connector='schannel',
-        schannel_cert_name='host',
-        cipher_suite='ECDH+AESGCM',
-    )
-    assert tls.cipher_suite is None
-    assert any(
-        line.startswith('[WARNING] Ignoring leftover TLS file options') and 'cipher_suite' in line
-        for line in messages
-    )
-
-
-def test_pkcs11_ignores_explicit_cipher_suite():
-    tls = _pkcs11(cipher_suite='ECDH+AESGCM')
-    assert tls.cipher_suite == 'system'
-
-
-def test_schannel_rejects_pkcs11_identity():
-    with pytest.raises(ConfigurationError, match='cannot be combined with pkcs11'):
-        TLSConfig(
-            connector='schannel',
-            schannel_cert_name='host',
-            pkcs11_module='/m.so',
-            pkcs11_key_uri='pkcs11:x',
-        )
-
-
-def test_select_schannel_both_identities_fails(platform_win):
-    with pytest.raises(ConfigurationError, match='only one Schannel identity'):
-        TLSConfig(connector='schannel', schannel_cert_name='host', schannel_cert_thumbprint='AABB')
-
-
-def test_select_file_with_schannel_keys_fails(platform_linux):
-    with pytest.raises(ConfigurationError, match='require server.tls.connector=schannel'):
-        TLSConfig(schannel_cert_thumbprint='AABB')
-
-
-def test_select_cert_store_without_schannel_fails(platform_linux):
-    with pytest.raises(ConfigurationError, match='identity_cert_store requires'):
-        TLSConfig(schannel_cert_store='MY')
 
 
 def test_select_schannel_ignores_log_all_messages(platform_win):

@@ -56,6 +56,10 @@ HOST_CA_ANCHOR_DIRS = (
     '/etc/ca-certificates/trust-source/anchors',
 )
 HOST_CA_ANCHOR_SUFFIXES = ('.pem', '.crt')
+# CA file the cx_Freeze ssl hook points SSL_CERT_FILE at, relative to the agent root. The Linux
+# packages ship it as a symlink to the host bundle (OP-78155), so it must be matched by its own
+# path: resolving it would land outside the install.
+FREEZE_CA_FILE = Path('bin', 'share', 'certs.pem')
 # RHEL/Fedora crypto-policies OpenSSL backend (MinProtocol / MaxProtocol).
 HOST_CRYPTO_POLICY_OPENSSLCNF = Path('/etc/crypto-policies/back-ends/opensslcnf.config')
 HOST_OPENSSL = '/usr/bin/openssl'
@@ -700,6 +704,9 @@ def _path_is_inside_agent_install(path: str | None) -> bool:
     if not path or not getattr(sys, 'frozen', False):
         return False
     try:
+        freeze_ca_file = os.path.abspath(get_agent_root() / FREEZE_CA_FILE)
+        if os.path.abspath(path) == freeze_ca_file:
+            return True
         resolved = Path(path).resolve()
         root = get_agent_root().resolve()
     except (OSError, RuntimeError, ValueError):
